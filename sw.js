@@ -9,7 +9,7 @@
    School DATA (fees, payments, students) always comes live from Supabase and is
    never cached here, so numbers are never stale. */
 
-const CACHE_VERSION = 'najman-shell-v2';
+const CACHE_VERSION = 'najman-shell-v3';
 const SHELL = './index.html';
 
 const CORE_ASSETS = [
@@ -29,7 +29,9 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION).then((cache) =>
       // add each file on its own so one failure does not lose everything
-      Promise.all(CORE_ASSETS.map((u) => cache.add(u).catch(() => null)))
+      Promise.all(CORE_ASSETS.map((u) =>
+        fetch(u).then(clean).then((r) => (r && r.ok ? cache.put(u, r) : null)).catch(() => null)
+      ))
     )
   );
 });
@@ -55,6 +57,14 @@ function isPhoto(url) {
   return /\.supabase\.co$/.test(url.hostname) && url.pathname.indexOf('/storage/v1/object/public/') === 0;
 }
 
+// A response that came through a redirect (e.g. /index.html -> /) must NOT be
+// served to a page navigation: Chrome refuses it (ERR_FAILED). Rebuild it clean.
+async function clean(res) {
+  if (!res || !res.redirected) return res;
+  const body = await res.clone().blob();
+  return new Response(body, { status: 200, statusText: 'OK', headers: res.headers });
+}
+
 function storable(res) {
   return res && (res.ok || res.type === 'opaque');
 }
@@ -78,8 +88,9 @@ async function refreshShell() {
   try {
     const cache = await caches.open(CACHE_VERSION);
     const old = await cache.match(SHELL);
-    const res = await fetch(SHELL, { cache: 'no-cache' });
-    if (!res || !res.ok) return;
+    const res0 = await fetch(SHELL, { cache: 'no-cache' });
+    if (!res0 || !res0.ok) return;
+    const res = await clean(res0);
     const changed = !old ||
       (old.headers.get('etag') || old.headers.get('content-length')) !==
       (res.headers.get('etag') || res.headers.get('content-length'));
@@ -99,14 +110,15 @@ self.addEventListener('fetch', (event) => {
   // The app page: show the cached copy immediately, update it in the background.
   if (req.mode === 'navigate') {
     event.respondWith(
-      caches.match(SHELL).then((cached) => {
-        if (cached) { event.waitUntil(refreshShell()); return cached; }
-        return fetch(req).then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_VERSION).then((c) => c.put(SHELL, copy));
-          return res;
-        });
-      })
+      caches.match(SHELL).then(async (cached) => {
+        if (cached && !cached.redirected) { event.waitUntil(refreshShell()); return cached; }
+        const res = await fetch(req);
+        try {
+          const c = await clean(res.clone());
+          if (c && c.ok) (await caches.open(CACHE_VERSION)).put(SHELL, c);
+        } catch (e) {}
+        return res;
+      }).catch(() => fetch(req))
     );
     return;
   }
